@@ -1,0 +1,270 @@
+name: Build Aether GKI 6.12 (SukiSU-Nova + SUSFS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_tag:
+        description: "GKI kernel tag (android16-6.12-2025-09_r9 matches 6.12.30-android16-5)"
+        required: true
+        default: "android16-6.12-2025-09_r9"
+        type: string
+      clang_version:
+        description: "AOSP Prebuilt Clang version"
+        required: true
+        default: "clang-r547379"
+        type: choice
+        options:
+          - clang-r547379
+          - clang-r584948c
+      kernel_name:
+        description: "Custom kernel name suffix"
+        required: true
+        default: "Aether"
+        type: string
+      enable_kpm:
+        description: "Enable KPM (CONFIG_KPM=y)"
+        required: true
+        default: false
+        type: boolean
+      dry_run:
+        description: "Dry run only (check patches and .config without compiling)"
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  ARCH: arm64
+  SUBARCH: arm64
+  KERNEL_REPO: https://android.googlesource.com/kernel/common
+  SUSFS_REPO: https://gitlab.com/simonpunk/susfs4ksu.git
+  SUSFS_BRANCH: gki-android16-6.12
+  SUKISU_SETUP_URL: https://raw.githubusercontent.com/SukiSU-Nova/SukiSU-Nova/main/kernel/setup.sh
+  AK3_REPO: https://github.com/osm0sis/AnyKernel3.git
+  CCACHE_DIR: ${{ github.workspace }}/.ccache
+  CCACHE_MAXSIZE: 4G
+
+jobs:
+  build:
+    name: Aether-6.12-Build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    steps:
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force || true
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache cpio curl dwarves flex git \
+            libelf-dev libncurses-dev libssl-dev lz4 python3 rsync \
+            tar unzip xz-utils zip zstd
+
+      - name: Download AOSP Prebuilt Clang
+        env:
+          CLANG_VER: ${{ inputs.clang_version }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/clang"
+          curl -fSL \
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/${CLANG_VER}.tar.gz" \
+            -o "$RUNNER_TEMP/clang.tar.gz"
+          tar -xzf "$RUNNER_TEMP/clang.tar.gz" -C "$RUNNER_TEMP/clang"
+          rm -f "$RUNNER_TEMP/clang.tar.gz"
+
+          if [ -x "$RUNNER_TEMP/clang/bin/clang" ]; then
+            echo "$RUNNER_TEMP/clang/bin" >> "$GITHUB_PATH"
+          else
+            CLANG_BIN="$(find "$RUNNER_TEMP/clang" -maxdepth 3 -type f -name clang -path '*/bin/clang' | head -n1)"
+            echo "$(dirname "$CLANG_BIN")" >> "$GITHUB_PATH"
+          fi
+
+      - name: Clone Android 16 GKI 6.12 kernel source
+        env:
+          KERNEL_TAG: ${{ inputs.kernel_tag }}
+        run: |
+          git clone --depth=1 --branch "$KERNEL_TAG" "$KERNEL_REPO" kernel
+          cd kernel
+          echo "=== Kernel Makefile Version ==="
+          head -n 5 Makefile
+          echo "=== Clean -dirty from setlocalversion ==="
+          if [ -f scripts/setlocalversion ]; then
+            sed -i 's/ -dirty//g; s/-dirty//g; s/-maybe-dirty//g' scripts/setlocalversion
+          fi
+
+      - name: Setup SukiSU-Nova (builtin branch)
+        run: |
+          cd kernel
+          curl -LSs "$SUKISU_SETUP_URL" | bash -s builtin
+          test -d drivers/kernelsu || test -d KernelSU
+
+      - name: Apply SUSFS patches (gki-android16-6.12)
+        run: |
+          git clone --depth=1 --branch "$SUSFS_BRANCH" "$SUSFS_REPO" susfs4ksu
+          cp -r susfs4ksu/kernel_patches/fs/* kernel/fs/
+          cp -r susfs4ksu/kernel_patches/include/linux/* kernel/include/linux/
+          cp "susfs4ksu/kernel_patches/50_add_susfs_in_${SUSFS_BRANCH}.patch" kernel/
+
+          # Skip 10_enable_susfs_for_ksu.patch because SukiSU-Nova builtin already includes KSU-side SUSFS glue
+          cd kernel
+          if ! patch -p1 --forward --batch < "50_add_susfs_in_${SUSFS_BRANCH}.patch"; then
+            echo "::error::SUSFS patch conflict detected! Check uploaded diagnostics artifact for .rej files."
+            find . -name '*.rej' -print
+            exit 1
+          fi
+
+      - name: Generate gki_defconfig and apply Aether / BBR / ThinLTO / SUSFS configs
+        env:
+          KERNEL_NAME: ${{ inputs.kernel_name }}
+          ENABLE_KPM: ${{ inputs.enable_kpm }}
+        run: |
+          cd kernel
+          mkdir -p out
+
+          clang --version
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 gki_defconfig
+
+          # Read existing LOCALVERSION (e.g. "-4k") and insert -Aether without dropping -4k
+          CUR_LV="$(grep '^CONFIG_LOCALVERSION=' out/.config | cut -d'"' -f2 || true)"
+          if [[ "$CUR_LV" == *"-4k" ]]; then
+            NEW_LV="${CUR_LV%-4k}-${KERNEL_NAME}-4k"
+          else
+            NEW_LV="${CUR_LV}-${KERNEL_NAME}"
+          fi
+          echo "LOCALVERSION: '${CUR_LV}' -> '${NEW_LV}'"
+
+          # Naming + ThinLTO + BBR + FQ + CUBIC fallback
+          ./scripts/config --file out/.config \
+            --set-str LOCALVERSION "$NEW_LV" \
+            --disable LOCALVERSION_AUTO \
+            --disable LTO_NONE \
+            --disable LTO_CLANG_FULL \
+            --enable LTO_CLANG_THIN \
+            --enable CC_OPTIMIZE_FOR_PERFORMANCE \
+            --enable TCP_CONG_ADVANCED \
+            --enable TCP_CONG_BBR \
+            --enable TCP_CONG_CUBIC \
+            --enable DEFAULT_BBR \
+            --set-str DEFAULT_TCP_CONG bbr \
+            --enable NET_SCH_FQ \
+            --enable NET_SCH_FQ_CODEL
+
+          # SukiSU-Nova + SUSFS core options
+          ./scripts/config --file out/.config \
+            --enable KSU \
+            --enable KSU_SUSFS \
+            --enable KSU_SUSFS_SUS_PATH \
+            --enable KSU_SUSFS_SUS_MOUNT \
+            --enable KSU_SUSFS_SUS_KSTAT \
+            --enable KSU_SUSFS_SPOOF_UNAME \
+            --enable KSU_SUSFS_ENABLE_LOG \
+            --enable KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
+            --enable KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
+            --enable KSU_SUSFS_OPEN_REDIRECT \
+            --enable KSU_SUSFS_SUS_MAP
+
+          if [ "$ENABLE_KPM" = "true" ]; then
+            ./scripts/config --file out/.config \
+              --enable KPM \
+              --enable KALLSYMS \
+              --enable KALLSYMS_ALL
+          else
+            ./scripts/config --file out/.config --disable KPM
+          fi
+
+          # Disable Rust binder if rustc is not installed in the standalone make environment
+          if grep -q '^CONFIG_RUST=y' out/.config && ! command -v rustc >/dev/null 2>&1; then
+            echo "::warning::rustc not found; disabling CONFIG_RUST and CONFIG_ANDROID_BINDER_IPC_RUST."
+            ./scripts/config --file out/.config \
+              --disable RUST \
+              --disable ANDROID_BINDER_IPC_RUST
+          fi
+
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
+
+          echo "=== Verifying Effective Config ==="
+          grep -E '^(CONFIG_LOCALVERSION|CONFIG_LTO_CLANG|CONFIG_TCP_CONG_BBR|CONFIG_DEFAULT_TCP_CONG|CONFIG_NET_SCH_FQ|CONFIG_KSU|CONFIG_KSU_SUSFS|CONFIG_KPM)=' out/.config || true
+
+          for opt in CONFIG_KSU=y CONFIG_KSU_SUSFS=y CONFIG_LTO_CLANG_THIN=y CONFIG_TCP_CONG_BBR=y CONFIG_NET_SCH_FQ=y; do
+            if ! grep -qx "$opt" out/.config; then
+              echo "::error::Required option missing from out/.config: $opt"
+              exit 1
+            fi
+          done
+
+          echo "=== Resulting kernelrelease ==="
+          make -s O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 kernelrelease
+
+      - name: Stop here if dry_run is enabled
+        if: ${{ inputs.dry_run }}
+        run: |
+          echo "Dry run passed! All patches applied and required .config flags are active."
+
+      - name: Compile kernel Image
+        if: ${{ !inputs.dry_run }}
+        env:
+          KERNEL_NAME: ${{ inputs.kernel_name }}
+        run: |
+          cd kernel
+          export KBUILD_BUILD_USER="$KERNEL_NAME"
+          export KBUILD_BUILD_HOST="github"
+          make -j"$(nproc --all)" \
+            O=out \
+            ARCH=arm64 \
+            CC="ccache clang" \
+            LLVM=1 \
+            LLVM_IAS=1 \
+            Image 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+
+          test -f out/arch/arm64/boot/Image
+
+      - name: Package AnyKernel3 zip
+        if: ${{ !inputs.dry_run }}
+        env:
+          KERNEL_NAME: ${{ inputs.kernel_name }}
+        run: |
+          git clone --depth=1 "$AK3_REPO" AnyKernel3
+          cp kernel/out/arch/arm64/boot/Image AnyKernel3/Image
+
+          cd AnyKernel3
+          rm -rf .git README.md LICENSE
+
+          sed -i "s/^kernel.string=.*/kernel.string=${KERNEL_NAME} GKI 6.12 (SukiSU-Nova + SUSFS)/" anykernel.sh
+          sed -i "s/^do.devicecheck=.*/do.devicecheck=0/" anykernel.sh
+          sed -i "s|^block=.*;|block=boot;|" anykernel.sh
+          sed -i "s/^is_slot_device=.*/is_slot_device=auto;/" anykernel.sh
+          sed -i "s/^patch_vbmeta_flag=.*/patch_vbmeta_flag=auto;/" anykernel.sh
+
+          KREL="$(make -s -C "$GITHUB_WORKSPACE/kernel" O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 kernelrelease)"
+          STAMP="$(date -u +%Y%m%d-%H%M)"
+          ZIP_NAME="${KERNEL_NAME}-${KREL}-${STAMP}-AnyKernel3.zip"
+          zip -r9 "$GITHUB_WORKSPACE/${ZIP_NAME}" ./*
+          echo "ZIP_PATH=$GITHUB_WORKSPACE/${ZIP_NAME}" >> "$GITHUB_ENV"
+          echo "ZIP_NAME=${ZIP_NAME}" >> "$GITHUB_ENV"
+          ls -lh "$GITHUB_WORKSPACE/${ZIP_NAME}"
+
+      - name: Upload AnyKernel3 artifact
+        if: ${{ !inputs.dry_run }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ZIP_NAME }}
+          path: ${{ env.ZIP_PATH }}
+          retention-days: 14
+
+      - name: Upload diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-diagnostics
+          path: |
+            build.log
+            kernel/out/.config
+            kernel/**/*.rej
+          if-no-files-found: ignore
+          
